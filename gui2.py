@@ -12,7 +12,13 @@ Logic must be 3.3 V TTL. STM32 must explicitly transmit newline-terminated
 ASCII; CubeIDE Expressions / Live Expressions data is not a UART stream.
 
 Example transmitted packet (one line ending in \\n):
-temperature_c=26.5642,pump_duty=95,rf_voltage=0.0000,watchdog=OK
+Actual UART line observed on Raspberry Pi:
+TEMP_X100=2683,NTC_ADC=32517,NTC_V=1637,NTC_R=4628,RF_ADC=0,RF_V=0,PUMP=95,BUZZER=0
+TEMP_X100 is hundredths of a degree Celsius. RF_V is treated as mV,
+consistent with NTC_V=1637 corresponding to 1.637 V.
+An optional WATCHDOG=OK field may be transmitted by future firmware.
+Otherwise the watchdog card displays *UART link heartbeat* only;
+this is NOT proof of a healthy or even enabled MCU hardware watchdog.
 
 "watchdog=OK" is a claim sent by firmware, NOT independent proof of IWDG
 functionality. A numerical watchdog state has deliberately no assumed meaning.
@@ -44,8 +50,9 @@ MEDIUM_MAX_DUTY = 66.0
 FIELD_RE = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)\s*[:=]\s*([^,;\s}\]]+)")
 ALLOWED_FIELDS = {
     "temperature_c", "temperature", "temp", "ntc_temp", "ntc_temperature",
+    "temp_x100", "ntc_adc", "ntc_v", "ntc_r",
     "pump_duty", "pump", "pump_speed", "pump_state",
-    "rf_voltage", "adc_rf", "power_detector", "power_detect", "detector",
+    "rf_voltage", "rf_v", "rf_adc", "adc_rf", "power_detector", "power_detect", "detector",
     "watchdog", "watchdog_status", "wdg", "wdg_status", "iwdg_status",
 }
 
@@ -100,6 +107,10 @@ def interpret_fields(fields: dict) -> dict:
             if value is not None:
                 result["temp"] = (f"{value:.2f} °C", "NTC temperature from STM32")
             break
+    if "temp" not in result and "temp_x100" in fields:
+        centidegrees = finite_float(fields["temp_x100"], -10000, 30000)
+        if centidegrees is not None:
+            result["temp"] = (f"{centidegrees / 100:.2f} °C", "Live STM32 TEMP_X100 / 100")
 
     for name in ("pump_speed", "pump_state", "pump"):
         if name in fields:
@@ -108,11 +119,14 @@ def interpret_fields(fields: dict) -> dict:
                 result["pump"] = (("HIGH" if word == "FULL" else "OFF" if word == "STOPPED" else word),
                                   "Reported category from STM32 firmware")
                 break
-    else:
-        if "pump_duty" in fields:
-            duty = finite_float(fields["pump_duty"], 0, 100)
-            if duty is not None:
-                result["pump"] = (pump_label(duty), "PWM duty category; motor RPM not measured")
+    if "pump" not in result:
+        # The actual STM32 sends numeric PUMP=95 rather than PUMP_DUTY=95.
+        for name in ("pump_duty", "pump"):
+            if name in fields:
+                duty = finite_float(fields[name], 0, 100)
+                if duty is not None:
+                    result["pump"] = (pump_label(duty), "STM32 PWM duty band; not measured motor RPM")
+                    break
 
     for name in ("power_detector", "power_detect", "detector"):
         if name in fields:
@@ -128,8 +142,17 @@ def interpret_fields(fields: dict) -> dict:
             volts = finite_float(fields["rf_voltage"], 0, 100)
             if volts is not None:
                 result["power"] = (f"{volts:.4f} V", "RF detector sensor voltage (not RF watts)")
-        elif "adc_rf" in fields:
-            adc = finite_float(fields["adc_rf"], 0)
+        elif "rf_v" in fields:
+            millivolts = finite_float(fields["rf_v"], 0, 100000)
+            if millivolts is not None:
+                note = "RF detector voltage (RF_V millivolts; not watts)"
+                if "rf_adc" in fields:
+                    count = finite_float(fields["rf_adc"], 0)
+                    if count is not None:
+                        note += f" · ADC {count:g}"
+                result["power"] = (f"{millivolts / 1000:.4f} V", note)
+        elif "adc_rf" in fields or "rf_adc" in fields:
+            adc = finite_float(fields.get("adc_rf", fields.get("rf_adc")), 0)
             if adc is not None:
                 result["power"] = (f"ADC {adc:g}", "Raw RF detector ADC count")
 
@@ -186,6 +209,12 @@ class TelemetryState:
     def display(self, key, now=None):
         if now is None:
             now = time.monotonic()
+        if key == "watchdog" and (key not in self.times or now - self.times[key] > TELEMETRY_TIMEOUT_S):
+            # Communication watchdog fallback, NOT IWDG/WWDG status.
+            if self.last_valid_at is not None:
+                if now - self.last_valid_at <= TELEMETRY_TIMEOUT_S:
+                    return ("UART LINK ALIVE", "Serial heartbeat only · MCU watchdog NOT reported")
+                return ("UART TIMEOUT", "No recent telemetry · MCU watchdog unknown")
         if key not in self.times or now - self.times[key] > TELEMETRY_TIMEOUT_S:
             return ("NO LIVE DATA", "No fresh STM32 value received")
         return self.measurements[key]
@@ -445,10 +474,12 @@ class STM32Dashboard(QMainWindow):
             value, description = state.display(key, now)
             widget.setText(value)
             self.note_labels[key].setText(description)
-            fresh = key in state.times and now - state.times[key] <= TELEMETRY_TIMEOUT_S
+            fresh = (key in state.times and now - state.times[key] <= TELEMETRY_TIMEOUT_S) or (
+                key == "watchdog" and state.last_valid_at is not None and
+                now - state.last_valid_at <= TELEMETRY_TIMEOUT_S)
             widget.setStyleSheet("color:#0891B2;" if fresh else "color:#B45309;")
             if key == "watchdog" and fresh and any(
-                    token in value for token in ("FAULT", "ERROR", "FAILED", "TRIPPED")):
+                    token in value for token in ("FAULT", "ERROR", "FAILED", "TRIPPED", "TIMEOUT")):
                 widget.setStyleSheet("color:#DC2626;")
         status = self.receiver.status()
         self.status_label.setText(status)
