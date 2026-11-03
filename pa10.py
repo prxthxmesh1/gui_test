@@ -556,7 +556,7 @@ class PowerAmplifierGUI(QMainWindow):
         self.exit_pending = False
 
         self.setWindowTitle(
-            "Microwave RF Control"
+            "Microwave Thermal Ablation - SAMEER, MeitY"
         )
 
         self.resize(800, 480)
