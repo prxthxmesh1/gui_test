@@ -1,0 +1,1826 @@
+
+import sys
+import time
+import math
+import queue
+import argparse
+import socket
+from datetime import datetime
+
+import serial
+
+from PySide6.QtCore import (
+    Qt, QThread, Signal, QTimer, QSize
+)
+from PySide6.QtGui import (
+    QPainter, QColor, QPen, QBrush
+)
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFrame,
+    QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QScrollArea, QStackedWidget,
+    QCheckBox, QMessageBox, QSizePolicy, QSlider
+)
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+SERIAL_PORT = "/dev/serial0"
+BAUD_RATE = 115200
+
+TELEMETRY_TIMEOUT = 3.0
+RF_GENERATOR_IP = "192.168.10.10"
+RF_GENERATOR_PORT = 5025
+GENERATOR_UI_MIN = -40
+GENERATOR_UI_MAX = 12
+# GUI range is -40..+12 dBm, not an engineering-approved amplifier input range.
+# Always verify PA input-power ratings and use independent hardware interlocks.
+
+
+BACKGROUND = "#101827"
+CARD_COLOR = "#223248"
+TEXT_COLOR = "#F1F5F9"
+MUTED_COLOR = "#9AAEC7"
+BLUE = "#7DD3FC"
+GREEN = "#4ADE80"
+ORANGE = "#FBBF24"
+RED = "#F87171"
+
+# STM32 is responsible for accepting or denying RF enable requests.
+# The GUI reports commanded state; it is not independent RF feedback.
+
+
+# ============================================================
+# SERIAL TELEMETRY PARSER
+# ============================================================
+
+def parse_telemetry(line):
+    """
+    Expected STM32 packet:
+
+    PA,ms=1000,conn=0,valid=0,
+    fwd_mdBm=0,refl_mdBm=0,
+    current_mA=0,voltage_mV=0,temp_mC=0,
+    alarm=0,adc_valid=0,
+    fwd_mV=0,refl_mV=0,
+    isense_mV=0,tsense_mV=0,
+    alarm_out=0,enable=1,alarm_in=1,reset=0
+    """
+
+    if not line.startswith("PA,"):
+        return None
+
+    result = {}
+
+    for element in line.split(",")[1:]:
+        if "=" not in element:
+            continue
+
+        key, value = element.split("=", 1)
+
+        try:
+            result[key] = int(value.strip())
+        except ValueError:
+            continue
+
+    required = {
+        "ms",
+        "conn",
+        "valid",
+        "adc_valid",
+        "enable",
+        "alarm_in"
+    }
+
+    if not required.issubset(result):
+        return None
+
+    return result
+
+
+def calculate_vswr(forward_dbm, reflected_dbm):
+    """VSWR from calibrated forward/reflected dBm at a common reference plane.
+
+    None indicates invalid/unavailable data, not zero reflection.
+    """
+    try:
+        forward = float(forward_dbm)
+        reflected = float(reflected_dbm)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(forward) and math.isfinite(reflected)):
+        return None
+    if not (-120.0 <= forward <= 60.0 and -120.0 <= reflected <= 60.0):
+        return None
+    if reflected >= forward:
+        return None
+    gamma = 10.0 ** ((reflected - forward) / 20.0)
+    if not (0.0 <= gamma < 1.0):
+        return None
+    result = (1.0 + gamma) / (1.0 - gamma)
+    return result if math.isfinite(result) else None
+
+
+# ============================================================
+# UART COMMUNICATION WORKER
+# ============================================================
+
+class SerialWorker(QThread):
+
+    telemetry_received = Signal(dict)
+    connection_changed = Signal(bool)
+    acknowledgement = Signal(str)
+    error_message = Signal(str)
+
+    def __init__(self, port, baud, demo=False):
+        super().__init__()
+
+        self.port = port
+        self.baud = baud
+        self.demo = demo
+
+        self.running = True
+        self.tx_queue = queue.Queue()
+
+    def send_command(self, command):
+        # Supported commands match the current CM7 diagnostic protocol.
+        if command in ("DISABLE", "REQUEST_ON", "HEARTBEAT", "PUMP_ON", "PUMP_OFF"):
+            self.tx_queue.put(command + "\n")
+            return True
+        return False
+
+    def stop(self):
+        self.running = False
+
+    def run(self):
+        if self.demo:
+            self.run_demo()
+            return
+
+        while self.running:
+            try:
+                with serial.Serial(
+                    self.port,
+                    self.baud,
+                    timeout=0.2,
+                    write_timeout=0.5
+                ) as uart:
+
+                    self.connection_changed.emit(True)
+
+                    while self.running:
+
+                        # Transmit pending commands.
+                        try:
+                            while True:
+                                command = self.tx_queue.get_nowait()
+                                uart.write(command.encode("ascii"))
+                        except queue.Empty:
+                            pass
+
+                        raw = uart.readline()
+
+                        if not raw.endswith(b"\n"):
+                            continue
+
+                        line = raw.decode(
+                            "ascii",
+                            errors="replace"
+                        ).strip()
+
+                        if line.startswith(("ACK,", "EVENT,")):
+                            self.acknowledgement.emit(line)
+                            continue
+
+                        packet = parse_telemetry(line)
+
+                        if packet is not None:
+                            self.telemetry_received.emit(packet)
+
+            except (serial.SerialException, OSError) as exc:
+                # Never replay a stale pump ON after serial reconnection.
+                retained = []
+                while True:
+                    try:
+                        queued = self.tx_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if queued.strip() not in ("PUMP_ON", "PUMP_OFF"):
+                        retained.append(queued)
+                for queued in retained:
+                    self.tx_queue.put(queued)
+                self.connection_changed.emit(False)
+                self.error_message.emit(str(exc))
+
+                for _ in range(10):
+                    if not self.running:
+                        break
+                    time.sleep(0.2)
+
+        self.connection_changed.emit(False)
+
+    def run_demo(self):
+        self.connection_changed.emit(True)
+        start = time.monotonic()
+        self.demo_pump_on = 0
+
+        while self.running:
+            t = time.monotonic() - start
+
+            # Simulation only, not real amplifier data.
+            data = {
+                "ms": int(t * 1000),
+                "conn": 1,
+                "valid": 1,
+                "adc_valid": 1,
+                "fwd_mdBm": 0,
+                "refl_mdBm": 0,
+                "rf_valid": 0,
+                "temp_mC": int(
+                    32000 + 1500 * math.sin(t / 5)
+                ),
+                "so24_temp_mC": int(29500 + 2700 * math.sin(t / 8)),
+                "so24_valid": 1,
+                "so24_raw": 1915,
+                "pump_on": self.demo_pump_on,
+                "current_mA": 120,
+                "voltage_mV": 32000,
+                "alarm": 0,
+                "fwd_mV": 100,
+                "refl_mV": 50,
+                "isense_mV": 25,
+                "tsense_mV": 2100,
+                "alarm_out": 0,
+                "enable": 1,
+                "alarm_in": 1,
+                "reset": 0
+            }
+
+            self.telemetry_received.emit(data)
+
+            try:
+                while True:
+                    cmd = self.tx_queue.get_nowait()
+                    if cmd.strip() == "DISABLE":
+                        self.acknowledgement.emit("ACK,DISABLE,DEMO_ONLY")
+                    elif cmd.strip() == "REQUEST_ON":
+                        self.acknowledgement.emit(
+                            "ACK,REQUEST_ON,DENIED,INTERLOCK_NOT_VERIFIED"
+                        )
+                    elif cmd.strip() == "PUMP_ON":
+                        self.demo_pump_on = 1
+                        self.acknowledgement.emit("ACK,PUMP_ON,ON,DEMO_ONLY")
+                    elif cmd.strip() == "PUMP_OFF":
+                        self.demo_pump_on = 0
+                        self.acknowledgement.emit("ACK,PUMP_OFF,OFF,DEMO_ONLY")
+            except queue.Empty:
+                pass
+
+            self.msleep(500)
+
+        self.connection_changed.emit(False)
+
+
+# ============================================================
+# SCPI WORKER: separate thread to avoid freezing touchscreen
+# ============================================================
+
+class GeneratorWorker(QThread):
+    state_changed = Signal(bool, str)
+    level_changed = Signal(float)
+    output_changed = Signal(bool)
+    error_message = Signal(str)
+
+    def __init__(self, ip=RF_GENERATOR_IP, port=RF_GENERATOR_PORT, demo=False):
+        super().__init__()
+        self.ip, self.port, self.demo = ip, port, demo
+        self.running = True
+        self.commands = queue.Queue()
+        self.demo_level = -30.0
+        self._last_output = False
+
+    def set_power(self, level):
+        if GENERATOR_UI_MIN <= level <= GENERATOR_UI_MAX:
+            self.commands.put(("level", float(level)))
+            return True
+        return False
+
+    def set_output(self, enabled):
+        # RF output command is intentionally separate from PA enable.
+        self.commands.put(("output", bool(enabled)))
+        return True
+
+    def stop(self):
+        self.running = False
+
+    @staticmethod
+    def query(sock, cmd):
+        sock.sendall((cmd + "\n").encode("ascii"))
+        chunks = bytearray()
+        while not chunks.endswith(b"\n"):
+            part = sock.recv(4096)
+            if not part:
+                raise ConnectionError("SCPI connection closed")
+            chunks.extend(part)
+            if len(chunks) > 8192:
+                raise ValueError("SCPI response too long")
+        return chunks.decode("ascii", errors="replace").strip()
+
+    @staticmethod
+    def write(sock, cmd):
+        sock.sendall((cmd + "\n").encode("ascii"))
+
+    def run(self):
+        if self.demo:
+            self.state_changed.emit(True, "DEMO — no RF hardware")
+            self.level_changed.emit(self.demo_level)
+            self.output_changed.emit(False)
+            while self.running:
+                try:
+                    action, value = self.commands.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                if action == "level":
+                    self.demo_level = value
+                    self.level_changed.emit(value)
+                elif action == "output":
+                    self._last_output = bool(value)
+                    self.output_changed.emit(self._last_output)
+            self.state_changed.emit(False, "Disconnected")
+            return
+
+        while self.running:
+            try:
+                with socket.create_connection((self.ip, self.port), timeout=3) as sock:
+                    sock.settimeout(3)
+                    idn = self.query(sock, "*IDN?")
+                    if "SMCV100B" not in idn.upper():
+                        raise RuntimeError("Unexpected instrument: " + idn[:65])
+                    # Never enable RF at startup or after reconnect.
+                    self.state_changed.emit(True, "SMCV100B connected")
+                    self.output_changed.emit(self.query(sock, "OUTP:STAT?").strip() in ("1", "+1"))
+                    self.level_changed.emit(float(self.query(sock, "SOUR:POW:LEV:IMM:AMPL?")))
+                    last_poll = time.monotonic()
+                    while self.running:
+                        try:
+                            action, value = self.commands.get(timeout=0.15)
+                        except queue.Empty:
+                            action = None
+                        if action == "level":
+                            # Keep the latest slider level, without consuming ON/OFF commands.
+                            deferred = []
+                            while True:
+                                try:
+                                    a, v = self.commands.get_nowait()
+                                except queue.Empty:
+                                    break
+                                if a == "level":
+                                    value = v
+                                else:
+                                    deferred.append((a, v))
+                            for item in deferred:
+                                self.commands.put(item)
+                            if GENERATOR_UI_MIN <= value <= GENERATOR_UI_MAX:
+                                self.write(sock, f"SOUR:POW:LEV:IMM:AMPL {value:.1f}")
+                                actual = float(self.query(sock, "SOUR:POW:LEV:IMM:AMPL?"))
+                                self.level_changed.emit(actual)
+                                if abs(actual - value) > 0.05:
+                                    self.error_message.emit("Generator rejected requested power level")
+                        elif action == "output":
+                            # Same RF output state as the generator front-panel RF On/Off key.
+                            self.write(sock, "OUTP:STAT ON" if value else "OUTP:STAT OFF")
+                            actual = self.query(sock, "OUTP:STAT?").strip()
+                            if actual not in ("0", "+0", "1", "+1"):
+                                raise RuntimeError("Unrecognized RF output response: " + actual)
+                            state = actual in ("1", "+1")
+                            self.output_changed.emit(state)
+                            if state != value:
+                                self.error_message.emit("RF output command not confirmed by generator")
+                        if time.monotonic() - last_poll >= 1.5:
+                            self.output_changed.emit(self.query(sock, "OUTP:STAT?").strip() in ("1", "+1"))
+                            self.level_changed.emit(float(self.query(sock, "SOUR:POW:LEV:IMM:AMPL?")))
+                            last_poll = time.monotonic()
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.state_changed.emit(False, "Generator disconnected")
+                self.error_message.emit(str(exc))
+                # Clear queued requests after a dropped connection; do not replay RF ON.
+                while True:
+                    try:
+                        self.commands.get_nowait()
+                    except queue.Empty:
+                        break
+                for _ in range(10):
+                    if not self.running:
+                        break
+                    self.msleep(200)
+        self.state_changed.emit(False, "Disconnected")
+
+
+# ============================================================
+# POWER AMPLIFIER SLIDER
+# ============================================================
+
+class PowerSwitch(QWidget):
+    """OFF / request-ON touch control. Never indicates unverified RF ON."""
+
+    off_requested = Signal()
+    on_requested = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(180, 48)
+        self.pending_on = False
+
+    def set_pending(self, pending):
+        self.pending_on = bool(pending)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#37475D"))
+        painter.drawRoundedRect(8, 6, 164, 36, 18, 18)
+        # Right position means an ON *request*, never confirmed RF output.
+        knob_x = 136 if self.pending_on else 14
+        painter.setBrush(QColor("#FBBF24" if self.pending_on else "#F1F5F9"))
+        painter.drawEllipse(knob_x, 10, 28, 28)
+        painter.setPen(QColor("#AFC0D5"))
+        font = painter.font()
+        font.setPointSize(10)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(48, 29, "OFF")
+        painter.drawText(111, 29, "ON")
+        painter.end()
+
+    def mouseReleaseEvent(self, event):
+        # A single tap anywhere toggles the command; dragging is unnecessary.
+        if event.button() != Qt.LeftButton:
+            return
+        if self.pending_on:
+            self.set_pending(False)
+            self.off_requested.emit()
+        else:
+            self.on_requested.emit()
+        event.accept()
+
+
+# ============================================================
+# MEASUREMENT CARD
+# ============================================================
+
+class MetricCard(QFrame):
+
+    def __init__(self, name, unit, source):
+        super().__init__()
+
+        self.setObjectName("MetricCard")
+        self.setMinimumHeight(68)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setSpacing(2)
+
+        self.name = QLabel(name)
+        self.name.setObjectName("MetricTitle")
+
+        value_row = QHBoxLayout()
+        value_row.setSpacing(6)
+
+        self.value = QLabel("—")
+        self.value.setObjectName("MetricValue")
+
+        self.unit = QLabel(unit)
+        self.unit.setObjectName("MetricUnit")
+
+        value_row.addWidget(self.value)
+        value_row.addWidget(self.unit)
+        value_row.addStretch()
+
+        self.source = QLabel(source)
+        self.source.setObjectName("MetricSource")
+
+        layout.addWidget(self.name)
+        layout.addLayout(value_row)
+        layout.addWidget(self.source)
+
+    def set_reading(self, value):
+        self.value.setText(str(value))
+
+    def clear(self):
+        self.value.setText("—")
+
+
+# ============================================================
+# DIAGNOSTIC ROW
+# ============================================================
+
+class DiagnosticRow(QFrame):
+
+    def __init__(self, name, pin, unit=""):
+        super().__init__()
+
+        self.setObjectName("DiagnosticRow")
+        self.setMinimumHeight(43)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 5, 12, 5)
+
+        label = QLabel(name)
+        label.setMinimumWidth(145)
+        label.setStyleSheet(
+            "font-weight:bold;font-size:13px;"
+        )
+
+        pin_label = QLabel(pin)
+        pin_label.setStyleSheet(
+            "color:#AFC0D5;font-size:12px;"
+        )
+
+        self.value = QLabel("—" + unit)
+        self.value.setAlignment(
+            Qt.AlignRight | Qt.AlignVCenter
+        )
+        self.value.setMinimumWidth(115)
+        self.value.setStyleSheet(
+            "color:#E7EEF9;"
+            "font-weight:bold;font-size:13px;"
+        )
+
+        row.addWidget(label, 2)
+        row.addWidget(pin_label, 2)
+        row.addWidget(self.value, 1)
+
+    def set_value(self, value):
+        self.value.setText(str(value))
+
+
+# ============================================================
+# MAIN APPLICATION WINDOW
+# ============================================================
+
+class PowerAmplifierGUI(QMainWindow):
+
+    def __init__(self, port, demo=False):
+        super().__init__()
+
+        self.demo = demo
+        self.port = port
+
+        self.serial_connected = False
+        self.last_packet_time = 0.0
+        self.status_message_until = 0.0
+        self.pending_on_deadline = 0.0
+        self.commanded_on = False
+        self.exit_pending = False
+        self.pump_reported_on = None  # Never infer state from button press.
+        self.pump_pending = None
+        self.pump_pending_deadline = 0.0
+
+        self.setWindowTitle(
+            "Microwave RF Control"
+        )
+
+        self.resize(800, 480)
+        self.setMinimumSize(700, 420)
+
+        self.build_ui()
+        self.apply_styles()
+
+        self.worker = SerialWorker(
+            self.port,
+            BAUD_RATE,
+            demo=self.demo
+        )
+
+        self.worker.telemetry_received.connect(
+            self.update_telemetry
+        )
+        self.worker.connection_changed.connect(
+            self.update_connection
+        )
+        self.worker.acknowledgement.connect(
+            self.show_acknowledgement
+        )
+        self.worker.error_message.connect(
+            self.show_error
+        )
+
+        self.worker.start()
+        self.generator_connected = False
+        self.generator_rf_on = None
+        self.generator_worker = GeneratorWorker(demo=self.demo)
+        self.generator_worker.state_changed.connect(self.update_generator_state)
+        self.generator_worker.level_changed.connect(self.update_generator_level)
+        self.generator_worker.output_changed.connect(self.update_generator_output)
+        self.generator_worker.error_message.connect(self.generator_error)
+        self.generator_worker.start()
+
+        self.timeout_timer = QTimer(self)
+        self.timeout_timer.timeout.connect(
+            self.check_timeout
+        )
+        self.timeout_timer.start(250)
+        self.heartbeat_timer = QTimer(self)
+        self.heartbeat_timer.timeout.connect(self.send_heartbeat)
+        self.heartbeat_timer.start(1000)
+
+    # --------------------------------------------------------
+    # BUILD UI
+    # --------------------------------------------------------
+
+    def build_ui(self):
+        self.pages = QStackedWidget()
+        self.setCentralWidget(self.pages)
+        self.main_page = QWidget()
+        self.monitor_page = QWidget()
+        self.diagnostics_page = QWidget()
+        for page in (self.main_page, self.monitor_page, self.diagnostics_page):
+            self.pages.addWidget(page)
+        self.build_main_page()
+        self.build_monitor_page()
+        self.build_diagnostics_page()
+        self.pages.setCurrentIndex(0)
+
+    def navigation_button(self, title, destination):
+        button = QPushButton(title)
+        button.setObjectName("NavButton")
+        button.clicked.connect(lambda: self.pages.setCurrentIndex(destination))
+        button.setMinimumHeight(36)
+        return button
+
+    def build_main_page(self):
+        outer = QVBoxLayout(self.main_page)
+        outer.setContentsMargins(12, 8, 12, 8)
+        outer.setSpacing(7)
+        header = QHBoxLayout()
+        title = QLabel("◉   Microwave RF Control")
+        title.setObjectName("PageTitle")
+        self.rf_badge = QLabel("PA UNKNOWN")
+        self.rf_badge.setObjectName("RFBadge")
+        self.exit_button = QPushButton("EXIT  ✕")
+        self.exit_button.setObjectName("ExitButton")
+        self.exit_button.clicked.connect(self.request_exit)
+        header.addWidget(title)
+        header.addStretch()
+        header.addWidget(self.rf_badge)
+        header.addWidget(self.exit_button)
+        outer.addLayout(header)
+
+        # Real SO24 telemetry and one-tap manual pump control.
+        future = QFrame()
+        future.setObjectName("ControlCard")
+        future_row = QHBoxLayout(future)
+        future_row.setContentsMargins(12, 8, 12, 8)
+        future_row.setSpacing(15)
+        temp_box = QVBoxLayout()
+        temp_box.addWidget(QLabel("♨   SO24 Temperature"))
+        self.ntc_value = QLabel("— °C")
+        self.ntc_value.setObjectName("FocusValue")
+        temp_box.addWidget(self.ntc_value)
+        self.ntc_status = QLabel("PF6 / ADC3 · Waiting for STM32")
+        self.ntc_status.setObjectName("FooterMessage")
+        temp_box.addWidget(self.ntc_status)
+        pump_box = QVBoxLayout()
+        pump_box.addWidget(QLabel("◉   Peristaltic Pump · Manual Control"))
+        pump_row = QHBoxLayout()
+        self.pump_switch = QPushButton("OFF    ●    ON")
+        self.pump_switch.setObjectName("PumpSwitch")
+        self.pump_switch.setCheckable(True)
+        self.pump_switch.setMinimumSize(165, 42)
+        self.pump_switch.setEnabled(False)
+        self.pump_switch.clicked.connect(self.toggle_pump)
+        pump_row.addWidget(self.pump_switch)
+        self.pump_value = QLabel("State unknown")
+        self.pump_value.setObjectName("PumpReported")
+        pump_row.addWidget(self.pump_value)
+        pump_row.addStretch()
+        pump_box.addLayout(pump_row)
+        self.pump_note = QLabel("STM32 PE9 · Tap once to toggle · Commanded state, not flow feedback")
+        self.pump_note.setObjectName("FooterMessage")
+        pump_box.addWidget(self.pump_note)
+        future_row.addLayout(temp_box, 1)
+        future_row.addLayout(pump_box, 2)
+        outer.addWidget(future)
+
+        pa = QFrame()
+        pa.setObjectName("ControlCard")
+        pa_row = QHBoxLayout(pa)
+        pa_row.setContentsMargins(12, 5, 12, 5)
+        pa_row.addWidget(QLabel("♧  Power Amplifier"))
+        self.power_switch = PowerSwitch()
+        self.power_switch.off_requested.connect(self.request_rf_off)
+        self.power_switch.on_requested.connect(self.request_rf_on)
+        pa_row.addWidget(self.power_switch)
+        self.off_button = QPushButton("REQUEST RF OFF")
+        self.off_button.setObjectName("OffButton")
+        self.off_button.clicked.connect(self.request_rf_off)
+        pa_row.addWidget(self.off_button)
+        outer.addWidget(pa)
+
+        generator = QFrame()
+        generator.setObjectName("ControlCard")
+        gen_box = QVBoxLayout(generator)
+        gen_box.setContentsMargins(14, 8, 14, 8)
+        gen_box.setSpacing(6)
+        gen_head = QHBoxLayout()
+        gen_head.addWidget(QLabel("▣  R&S SMCV100B  –  RF Generator"))
+        gen_head.addStretch()
+        self.generator_connection = QLabel("●  LAN: Connecting...")
+        gen_head.addWidget(self.generator_connection)
+        gen_box.addLayout(gen_head)
+        # One-tap RF output switch, in the FIRST row of the generator section.
+        # Checked state is set ONLY from instrument readback.
+        rf_row = QHBoxLayout()
+        rf_label = QLabel("RF OUTPUT")
+        rf_label.setStyleSheet("font-size: 14px; font-weight: bold;")
+        rf_row.addWidget(rf_label)
+        self.generator_rf_switch = QPushButton("OFF   ●   ON")
+        self.generator_rf_switch.setObjectName("GeneratorRFSwitch")
+        self.generator_rf_switch.setCheckable(True)
+        self.generator_rf_switch.setMinimumSize(154, 40)
+        self.generator_rf_switch.setEnabled(False)
+        self.generator_rf_switch.clicked.connect(self.toggle_generator_rf)
+        rf_row.addWidget(self.generator_rf_switch)
+        self.generator_output = QLabel("RF: UNKNOWN")
+        self.generator_output.setObjectName("GeneratorRFStatus")
+        rf_row.addStretch(1)
+        rf_row.addWidget(self.generator_output)
+        gen_box.addLayout(rf_row)
+        gen_row = QHBoxLayout()
+        self.generator_level = None
+        for label, delta in (("−3", -3), ("−1", -1)):
+            button = QPushButton(label)
+            button.setMinimumHeight(42)
+            button.clicked.connect(lambda _checked=False, change=delta: self.change_generator_level(change))
+            gen_row.addWidget(button, 1)
+        self.generator_value = QLabel("— dBm")
+        self.generator_value.setAlignment(Qt.AlignCenter)
+        self.generator_value.setObjectName("FocusValue")
+        self.generator_value.setMinimumWidth(115)
+        self.generator_value.setStyleSheet("background: #061B2F; border: 2px solid #42D9FC; border-radius: 8px; padding: 5px;")
+        gen_row.addWidget(self.generator_value, 3)
+        for label, delta in (("+1", 1), ("+3", 3)):
+            button = QPushButton(label)
+            button.setMinimumHeight(42)
+            button.clicked.connect(lambda _checked=False, change=delta: self.change_generator_level(change))
+            gen_row.addWidget(button, 1)
+        gen_box.addWidget(QLabel("RF Generator Power (dBm)"))
+        gen_box.addLayout(gen_row)
+        slider_row = QHBoxLayout()
+        slider_row.addWidget(QLabel("−40"))
+        self.generator_slider = QSlider(Qt.Horizontal)
+        self.generator_slider.setRange(GENERATOR_UI_MIN, GENERATOR_UI_MAX)
+        self.generator_slider.setSingleStep(1)
+        self.generator_slider.setPageStep(3)
+        self.generator_slider.setValue(-30)
+        self.generator_slider.setEnabled(False)
+        self.generator_slider.sliderReleased.connect(self.commit_generator_slider)
+        self.generator_slider.valueChanged.connect(self.preview_generator_slider)
+        slider_row.addWidget(self.generator_slider, 1)
+        slider_row.addWidget(QLabel("+12 dBm"))
+        gen_box.addLayout(slider_row)
+        self.generator_limit_label = QLabel(
+            "Minimum: −40 dBm   |   Maximum: +12 dBm   |   Readback from generator"
+        )
+        self.generator_limit_label.setObjectName("FooterMessage")
+        gen_box.addWidget(self.generator_limit_label)
+        outer.addWidget(generator, 1)
+
+        self.control_status = QLabel("PA ON requires STM32 authorization")
+        self.control_status.setObjectName("FooterMessage")
+        outer.addWidget(self.control_status)
+        footer = QHBoxLayout()
+        footer.addWidget(self.navigation_button("Page 2  ›", 1))
+        footer.addStretch()
+        self.i2c_status = QLabel("I²C: Unverified")
+        self.adc_status = QLabel("ADC: Not verified")
+        footer.addWidget(self.i2c_status)
+        footer.addSpacing(8)
+        footer.addWidget(self.adc_status)
+        outer.addLayout(footer)
+        self.message = QLabel("Waiting for STM32 telemetry")
+        self.message.setObjectName("FooterMessage")
+        outer.addWidget(self.message)
+
+    def build_monitor_page(self):
+        outer = QVBoxLayout(self.monitor_page)
+        outer.setContentsMargins(12, 9, 12, 9)
+        outer.setSpacing(8)
+        heading = QHBoxLayout()
+        heading.addWidget(QLabel("▥   PA Telemetry  |  3 × 3"))
+        heading.addStretch()
+        btn = QPushButton("EXIT ✕")
+        btn.setObjectName("ExitButton")
+        btn.clicked.connect(self.request_exit)
+        heading.addWidget(btn)
+        outer.addLayout(heading)
+        definitions = [
+            ("forward", "Forward Power", "dBm", "I²C Reg 245"),
+            ("reflected", "Reflected Power", "dBm", "I²C Reg 247"),
+            ("vswr", "VSWR", ":1", "Calculated from P_f / P_r"),
+            ("voltage", "Supply Voltage", "V", "I²C Reg 251"),
+            ("current", "Supply Current", "A", "I²C Reg 249"),
+            ("temperature", "Temperature", "°C", "I²C Reg 253"),
+            ("alarm", "Alarm", "", "I²C Reg 119"),
+            ("i2c", "I²C Status", "", "Amplifier ↔ STM32"),
+            ("uart", "UART Status", "", "STM32 ↔ Raspberry Pi"),
+        ]
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.cards = {}
+        for index, (key, title, unit, source) in enumerate(definitions):
+            card = MetricCard(title, unit, source)
+            self.cards[key] = card
+            grid.addWidget(card, index // 3, index % 3)
+        for i in range(3):
+            grid.setColumnStretch(i, 1)
+            grid.setRowStretch(i, 1)
+        outer.addLayout(grid, 1)
+        nav = QHBoxLayout()
+        nav.addWidget(self.navigation_button("‹  Home", 0))
+        nav.addStretch()
+        nav.addWidget(self.navigation_button("Additional Data  ›", 2))
+        outer.addLayout(nav)
+
+    def toggle_generator_rf(self, checked):
+        # Qt toggles visually first; reset until instrument confirms status.
+        self.generator_rf_switch.blockSignals(True)
+        self.generator_rf_switch.setChecked(self.generator_rf_on is True)
+        self.generator_rf_switch.blockSignals(False)
+        if not self.generator_connected or self.generator_rf_on is None:
+            self.set_status("RF generator disconnected or state not verified")
+            return
+        requested_on = not self.generator_rf_on
+        if requested_on and not self.demo:
+            level_text = (f"{self.generator_level:+.1f} dBm"
+                          if self.generator_level is not None else "UNKNOWN")
+            response = QMessageBox.warning(
+                self, "Enable generator RF output?",
+                "This will enable REAL RF output from the SMCV100B.\n\n"
+                f"Generator level: {level_text}\n"
+                "Verify PA rated input power, cooling, interlocks and 50-ohm RF load.\n"
+                "A software switch is not a hardware safety interlock.\n\n"
+                "Enable RF generator output now?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No
+            )
+            if response != QMessageBox.Yes:
+                return
+        self.generator_rf_switch.setEnabled(False)
+        self.generator_output.setText("RF: SWITCHING...")
+        self.generator_worker.set_output(requested_on)
+
+    def preview_generator_slider(self, value):
+        if self.generator_slider.isSliderDown():
+            self.generator_value.setText(f"{value:+d} dBm · preview")
+
+    def commit_generator_slider(self):
+        self.set_generator_level(self.generator_slider.value())
+
+    def change_generator_level(self, change):
+        if self.generator_level is None:
+            self.set_status("Generator level not yet verified")
+            return
+        self.set_generator_level(max(GENERATOR_UI_MIN, min(GENERATOR_UI_MAX,
+            round(self.generator_level) + change)))
+
+    def set_generator_level(self, level):
+        if self.demo:
+            pass
+        if not GENERATOR_UI_MIN <= level <= GENERATOR_UI_MAX:
+            self.set_status("Requested setting outside slider range")
+            self.restore_generator_slider()
+            return
+        # Above -30 dBm, request confirmation when the instrument RF output
+        # is ON. This is NOT a PA safety limit or a hardware interlock.
+        if (not self.demo and getattr(self, "generator_rf_on", None) is not False
+                and level > -30 and (self.generator_level is None or level > self.generator_level)):
+            answer = QMessageBox.warning(
+                self, "Confirm RF generator power",
+                f"Request {level:+.0f} dBm?\n\nThe generator RF output may be ON. "
+                "Verify your PA input limit, RF load and protection hardware first.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if answer != QMessageBox.Yes:
+                self.restore_generator_slider()
+                return
+        if not self.generator_worker.set_power(level):
+            self.set_status("Generator unavailable or request blocked")
+            self.restore_generator_slider()
+            return
+        self.generator_value.setText(f"{level:+.0f} dBm · pending")
+
+    def restore_generator_slider(self):
+        if self.generator_level is not None:
+            self.generator_slider.blockSignals(True)
+            self.generator_slider.setValue(round(self.generator_level))
+            self.generator_slider.blockSignals(False)
+            self.generator_value.setText(f"{self.generator_level:+.1f} dBm")
+
+    def update_generator_state(self, connected, message):
+        self.generator_connected = connected
+        self.generator_connection.setText(("●  " if connected else "○  ") + "LAN: " + message)
+        self.generator_slider.setEnabled(connected)
+        self.generator_rf_switch.setEnabled(connected and self.generator_rf_on is not None)
+        if not connected:
+            self.generator_rf_switch.setEnabled(False)
+            self.generator_rf_switch.setChecked(False)
+            self.generator_rf_switch.setText("OFF   ●   ON")
+            self.generator_rf_on = None
+            self.generator_level = None
+            self.generator_value.setText("— dBm")
+            self.generator_output.setText("Generator RF: Unverified")
+
+    def update_generator_level(self, value):
+        self.generator_level = value
+        self.generator_value.setText(f"{value:+.1f} dBm")
+        self.generator_slider.blockSignals(True)
+        self.generator_slider.setValue(max(GENERATOR_UI_MIN, min(GENERATOR_UI_MAX, round(value))))
+        self.generator_slider.blockSignals(False)
+
+    def update_generator_output(self, on):
+        # Only an instrument readback may change the displayed confirmed RF state.
+        self.generator_rf_on = bool(on)
+        self.generator_rf_switch.blockSignals(True)
+        self.generator_rf_switch.setChecked(bool(on))
+        self.generator_rf_switch.setText("OFF   ●   ON" if not on else "OFF   ●   ON")
+        self.generator_rf_switch.blockSignals(False)
+        self.generator_rf_switch.setEnabled(self.generator_connected)
+        self.generator_output.setText("● RF ON (reported)" if on else "● RF OFF (reported)")
+        self.generator_output.setStyleSheet("color: #4ADE80;" if on else "color: #F87171;")
+
+    def generator_error(self, error):
+        self.set_status("Generator: " + error[:95], 6.0)
+
+    # --------------------------------------------------------
+    # ADDITIONAL DATA PAGE
+    # --------------------------------------------------------
+
+    def build_diagnostics_page(self):
+        outer = QVBoxLayout(
+            self.diagnostics_page
+        )
+
+        outer.setContentsMargins(
+            15, 10, 15, 10
+        )
+        outer.setSpacing(8)
+
+        heading_row = QHBoxLayout()
+
+        heading_box = QVBoxLayout()
+        heading_box.setSpacing(1)
+
+        title = QLabel("Additional Data")
+        title.setObjectName("PageTitle")
+
+        subtitle = QLabel(
+            "Diagnostics & Pin Status"
+        )
+        subtitle.setStyleSheet(
+            "color:#9AAEC7;font-size:12px;"
+        )
+
+        heading_box.addWidget(title)
+        heading_box.addWidget(subtitle)
+
+        back_button = QPushButton(
+            "‹  Page 2"
+        )
+        back_button.setObjectName("NavButton")
+        back_button.clicked.connect(
+            lambda: self.pages.setCurrentIndex(1)
+        )
+
+        heading_row.addLayout(heading_box)
+        heading_row.addStretch()
+        heading_row.addWidget(back_button)
+        details_exit_button = QPushButton("EXIT ✕")
+        details_exit_button.setObjectName("ExitButton")
+        details_exit_button.clicked.connect(self.request_exit)
+        heading_row.addWidget(details_exit_button)
+
+        outer.addLayout(heading_row)
+
+        # Scrollable diagnostics area
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+
+        content = QWidget()
+        scroll.setWidget(content)
+
+        self.diag_layout = QVBoxLayout(content)
+        self.diag_layout.setSpacing(6)
+        self.diag_layout.setContentsMargins(
+            0, 0, 8, 0
+        )
+
+        self.diag_rows = {}
+
+        self.add_section("GPIO / Signal Status")
+
+        gpio = [
+            ("enable", "PA_ENABLE",
+             "J2-5 / STM32 PC6"),
+            ("reset", "RST_ALARM",
+             "J2-3 / STM32 PC7"),
+            ("alarm_out", "ALARM_OUT",
+             "J2-11 / STM32 PC8"),
+            ("alarm_in", "ALARM_IN",
+             "J2-7 / STM32 PC9"),
+            ("trigger", "TRIG_IN",
+             "J2-1 / STM32 PB10"),
+            ("scl", "I²C SCL",
+             "J2-13 / STM32 PB8"),
+            ("sda", "I²C SDA",
+             "J2-15 / STM32 PB9"),
+        ]
+
+        for key, label, pin in gpio:
+            self.add_diag_row(key, label, pin)
+
+        self.add_section("Analog Measurements")
+
+        analog = [
+            ("fwd_adc", "Forward Detector",
+             "J2-4 / STM32 PA0"),
+            ("refl_adc", "Reflected Detector",
+             "J2-2 / STM32 PA3"),
+            ("current_adc", "Current Sense",
+             "J2-6 / STM32 PC0"),
+            ("temp_adc", "Temperature Sense",
+             "J2-8 / STM32 PF11"),
+        ]
+
+        for key, label, pin in analog:
+            self.add_diag_row(key, label, pin)
+
+        self.add_section("Communication")
+
+        communication = [
+            ("i2c", "I²C Link", "PB8 / PB9"),
+            ("adc", "ADC Sampling", "ADC1 + DMA"),
+            ("uart", "UART Link", "UART4"),
+            ("last_update", "Last Update", "STM32"),
+            ("uptime", "STM32 Uptime", "CM7"),
+        ]
+
+        for key, label, pin in communication:
+            self.add_diag_row(key, label, pin)
+
+        self.add_section("Additional System Data")
+
+        extras = [
+            ("alarm_code", "Internal Alarm Code",
+             "I²C Reg 119"),
+            ("fwd_digital", "Digital Forward Power",
+             "I²C Reg 245"),
+            ("refl_digital", "Digital Reflected Power",
+             "I²C Reg 247"),
+            ("supply", "Supply Voltage",
+             "I²C Reg 251"),
+            ("supply_current", "Supply Current",
+             "I²C Reg 249"),
+            ("pa_temperature", "PA Temperature",
+             "I²C Reg 253")
+        ]
+
+        for key, label, pin in extras:
+            self.add_diag_row(key, label, pin)
+
+        self.diag_layout.addStretch()
+
+        outer.addWidget(scroll)
+        outer.addWidget(self.navigation_button("‹  Back to Page 2", 1))
+
+    def add_section(self, name):
+        label = QLabel(name)
+        label.setObjectName("SectionTitle")
+
+        self.diag_layout.addSpacing(5)
+        self.diag_layout.addWidget(label)
+
+    def add_diag_row(self, key, name, pin):
+        row = DiagnosticRow(name, pin)
+        self.diag_rows[key] = row
+
+        self.diag_layout.addWidget(row)
+
+    # --------------------------------------------------------
+    # GUI STYLES
+    # --------------------------------------------------------
+
+    def apply_styles(self):
+        self.setStyleSheet("""
+        QMainWindow, QWidget {
+            background: #071628;
+            color: #F1F5F9;
+            font-family: "DejaVu Sans";
+            font-size: 12px;
+        }
+
+        QLabel#PageTitle {
+            font-size: 20px;
+            font-weight: bold;
+            color: white;
+        }
+
+        QLabel#SectionTitle {
+            font-size: 15px;
+            font-weight: bold;
+            color: #F1F5F9;
+        }
+
+        QLabel#RFBadge {
+            background: #392A29;
+            color: #F97316;
+            border-radius: 12px;
+            padding: 5px 12px;
+            font-weight: bold;
+        }
+
+        QFrame#MetricCard {
+            background: #0B2540;
+            border: 1px solid #2294D2;
+            border-radius: 9px;
+        }
+
+        QLabel#MetricTitle {
+            color: #CDD9E7;
+            font-size: 12px;
+        }
+
+        QLabel#MetricValue {
+            color: white;
+            font-size: 21px;
+            font-weight: bold;
+        }
+
+        QLabel#MetricUnit {
+            color: #9AAEC7;
+            font-size: 11px;
+        }
+
+        QLabel#MetricSource {
+            color: #8FA3BC;
+            font-size: 10px;
+        }
+
+        QFrame#ControlCard {
+            background: #0B2540;
+            border: 1px solid #2294D2;
+            border-radius: 9px;
+        }
+
+        QFrame#DiagnosticRow {
+            background: #0B2540;
+            border: 1px solid #2294D2;
+            border-radius: 8px;
+        }
+
+        QPushButton {
+            background: #11548C;
+            border: 1px solid #5CCDFB;
+            border: none;
+            border-radius: 8px;
+            color: white;
+            padding: 8px 12px;
+            font-weight: bold;
+        }
+
+        QPushButton:pressed {
+            background: #405773;
+        }
+
+        QPushButton#ExitButton {
+            background: #C62F30;
+            border: 1px solid #FF8C85;
+            color: white;
+            font-size: 12px;
+            padding: 7px 12px;
+        }
+
+        QPushButton#OffButton {
+            background: #BF2425;
+            border: 1px solid #FF8378;
+            font-size: 14px;
+            font-weight: bold;
+        }
+
+        QPushButton#OffButton:pressed {
+            background: #B83A4B;
+        }
+
+        QPushButton#NavButton {
+            background: #10588E;
+            border: 1px solid #56C8F7;
+            font-size: 11px;
+            padding: 7px 10px;
+        }
+
+        QLabel#FooterMessage {
+            color: #A9BACF;
+            font-size: 10px;
+        }
+
+        QPushButton#PumpSwitch {
+            background: #7F2635;
+            border: 2px solid #F87171;
+            border-radius: 19px;
+            font-size: 13px;
+            font-weight: bold;
+            padding: 6px 10px;
+        }
+        QPushButton#PumpSwitch:checked {
+            background: #126644;
+            border: 2px solid #4ADE80;
+        }
+        QPushButton#PumpSwitch:disabled {
+            background: #455166;
+            border-color: #6B7280;
+        }
+        QLabel#PumpReported {
+            color: #CDD9E7;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        QPushButton#GeneratorRFSwitch {
+            background: #7F2635;
+            border: 2px solid #F87171;
+            border-radius: 19px;
+            font-size: 13px;
+            font-weight: bold;
+            color: white;
+            padding: 6px 10px;
+        }
+        QPushButton#GeneratorRFSwitch:checked {
+            background: #126644;
+            border: 2px solid #4ADE80;
+        }
+        QPushButton#GeneratorRFSwitch:disabled { background: #455166; border-color: #6B7280; }
+        QLabel#GeneratorRFStatus { font-size: 11px; font-weight: bold; }
+        QLabel#FocusValue { color: #8CEBFF; font-size: 22px; font-weight: bold; }
+        QSlider::groove:horizontal { height: 9px; border-radius: 4px; background: #455872; }
+        QSlider::sub-page:horizontal { background: #258AD1; border-radius: 4px; }
+        QSlider::handle:horizontal { background: #F1F5F9; width: 23px; margin: -8px 0; border-radius: 11px; }
+        QSlider:disabled { opacity: 0.5; }
+        QScrollArea {
+            background: transparent;
+            border: none;
+        }
+
+        QScrollBar:vertical {
+            background: #17253A;
+            width: 12px;
+            border-radius: 6px;
+        }
+
+        QScrollBar::handle:vertical {
+            background: #6483AC;
+            border-radius: 6px;
+            min-height: 40px;
+        }
+
+        QScrollBar::add-line:vertical,
+        QScrollBar::sub-line:vertical {
+            height: 0px;
+        }
+        """)
+
+    # --------------------------------------------------------
+    # CONTROL COMMAND
+    # --------------------------------------------------------
+
+    def request_exit(self):
+        """Ask STM32 to turn RF off before quitting; do not imply confirmation."""
+        if self.exit_pending:
+            return
+        self.exit_pending = True
+        self.exit_button.setEnabled(False)
+        self.request_rf_off()
+        self.set_status("Exiting: RF OFF requested; hardware state must be verified", 3.0)
+        # Best-effort generator OFF request. Confirmation is not guaranteed on exit.
+        if self.generator_connected:
+            self.generator_worker.set_output(False)
+        # Allow time for both workers to transmit queued OFF commands.
+        # The independent hardware shutdown must not depend on this delay.
+        QTimer.singleShot(1100, self.close)
+
+    def set_status(self, message, seconds=4.0):
+        self.status_message_until = time.monotonic() + seconds
+        self.message.setText(message)
+
+    def send_heartbeat(self):
+        if self.commanded_on and self.serial_connected and not self.demo:
+            self.worker.send_command("HEARTBEAT")
+
+    def request_rf_on(self):
+        # STM32 will authorize only if monitoring is healthy.
+        if not self.demo and not self.serial_connected:
+            self.power_switch.set_pending(False)
+            self.set_status("Cannot request ON: UART disconnected")
+            return
+        if not self.worker.send_command("REQUEST_ON"):
+            self.power_switch.set_pending(False)
+            self.set_status("ON request not supported")
+            return
+        self.power_switch.set_pending(True)
+        self.pending_on_deadline = time.monotonic() + 3.0
+        self.control_status.setText("ON request pending — not RF ON")
+        self.set_status("REQUEST_ON sent — awaiting STM32 decision")
+
+    def request_rf_off(self):
+        # Red button and OFF switch share the same shutdown command.
+        self.commanded_on = False
+        self.power_switch.set_pending(False)
+        self.pending_on_deadline = 0.0
+        self.control_status.setText("OFF requested — awaiting confirmation")
+        if not self.demo and not self.serial_connected:
+            self.set_status("UART disconnected: local OFF cannot be confirmed")
+            return
+        if self.worker.send_command("DISABLE"):
+            self.set_status("DISABLE sent — awaiting STM32 ACK")
+        else:
+            self.set_status("DISABLE command could not be queued")
+
+    def refresh_pump_control(self):
+        fresh = (self.serial_connected and self.last_packet_time > 0
+                 and time.monotonic() - self.last_packet_time <= TELEMETRY_TIMEOUT)
+        known = fresh and self.pump_reported_on is not None
+        self.pump_switch.blockSignals(True)
+        self.pump_switch.setChecked(bool(self.pump_reported_on) if known else False)
+        self.pump_switch.blockSignals(False)
+        self.pump_switch.setEnabled(bool(known and self.pump_pending is None))
+        if self.pump_pending is not None:
+            self.pump_value.setText("Switching…")
+        elif not known:
+            self.pump_value.setText("State unknown")
+        else:
+            self.pump_value.setText("ON · reported" if self.pump_reported_on else "OFF · reported")
+
+    def toggle_pump(self, _checked=False):
+        # A single click sends one UART request; telemetry confirms the state.
+        self.refresh_pump_control()
+        if not self.serial_connected or self.pump_reported_on is None:
+            self.set_status("Pump control unavailable: no live STM32 state")
+            return
+        if self.pump_pending is not None:
+            return
+        requested = not self.pump_reported_on
+        command = "PUMP_ON" if requested else "PUMP_OFF"
+        if not self.worker.send_command(command):
+            self.set_status("Pump command not supported")
+            return
+        self.pump_pending = requested
+        self.pump_pending_deadline = time.monotonic() + 3.5
+        self.refresh_pump_control()
+        self.set_status(command + " sent — waiting for STM32 telemetry")
+
+    def show_acknowledgement(self, message):
+        if message.startswith("ACK,PUMP_"):
+            # ACK is a command response; do not assume the motor is running.
+            if any(token in message.upper() for token in ("DENIED", "REJECT", "ERROR", "LOCKED")):
+                self.pump_pending = None
+                self.pump_pending_deadline = 0.0
+            self.refresh_pump_control()
+            self.set_status("STM32: " + message, 6.0)
+            return
+        if message.startswith("ACK,REQUEST_ON,ENABLED"):
+            self.commanded_on = True
+            self.power_switch.set_pending(True)
+            self.pending_on_deadline = 0.0
+            self.control_status.setText("Amplifier enable commanded — RF power unverified")
+            self.set_status("STM32 accepted ON; monitor RF output separately", 6.0)
+        elif message.startswith("ACK,REQUEST_ON,DENIED"):
+            self.commanded_on = False
+            self.power_switch.set_pending(False)
+            self.pending_on_deadline = 0.0
+            self.control_status.setText("ON denied — RF remains disabled")
+            self.set_status("STM32 denied ON: interlocks not verified", 6.0)
+        elif message.startswith("EVENT,RF_OFF,"):
+            self.commanded_on = False
+            self.power_switch.set_pending(False)
+            self.pending_on_deadline = 0.0
+            self.control_status.setText("STM32 reports RF OFF event")
+            self.set_status("STM32: " + message, 6.0)
+        elif message.startswith("ACK,DISABLE,"):
+            self.commanded_on = False
+            self.power_switch.set_pending(False)
+            self.pending_on_deadline = 0.0
+            self.control_status.setText("OFF requested — hardware not verified")
+            self.set_status("STM32: " + message, 6.0)
+        else:
+            # Unknown replies never imply RF ON.
+            self.power_switch.set_pending(False)
+            self.pending_on_deadline = 0.0
+            self.set_status("STM32: " + message, 6.0)
+
+    # --------------------------------------------------------
+    # CONNECTION STATUS
+    # --------------------------------------------------------
+
+    def update_connection(self, connected):
+        self.serial_connected = connected
+        if not connected:
+            self.pump_reported_on = None
+            self.pump_pending = None
+            self.pump_pending_deadline = 0.0
+        self.refresh_pump_control()
+        if connected:
+            self.cards["uart"].set_reading("Connected")
+        else:
+            self.cards["uart"].set_reading("Disconnected")
+            self.cards["i2c"].set_reading("Unknown")
+
+        if not connected:
+            self.commanded_on = False
+            self.power_switch.set_pending(False)
+            self.pending_on_deadline = 0.0
+            self.i2c_status.setText(
+                "UART: Disconnected"
+            )
+            self.invalidate_telemetry()
+            self.cards["uart"].set_reading("Disconnected")
+            self.cards["i2c"].set_reading("Unknown")
+
+    def show_error(self, message):
+        self.commanded_on = False
+        self.power_switch.set_pending(False)
+        self.pending_on_deadline = 0.0
+        self.cards["uart"].set_reading("Error")
+        self.set_status("Serial error: " + message[:75], 6.0)
+
+    # --------------------------------------------------------
+    # UPDATE TELEMETRY
+    # --------------------------------------------------------
+
+    def update_telemetry(self, p):
+        self.last_packet_time = time.monotonic()
+
+        # External SO24 temperature is distinct from PA I2C temperature.
+        so24_mC = p.get("so24_temp_mC")
+        if (p.get("so24_valid") == 1 and isinstance(so24_mC, int)
+                and -40000 <= so24_mC <= 150000):
+            self.ntc_value.setText(f"{so24_mC / 1000.0:.2f} °C")
+            self.ntc_status.setText("PF6 / ADC3 · Sensor valid")
+        else:
+            self.ntc_value.setText("— °C")
+            self.ntc_status.setText("SO24 reading unavailable / invalid")
+
+        # Only STM32 telemetry, not the button itself, confirms command state.
+        pump = p.get("pump_on")
+        if pump in (0, 1):
+            self.pump_reported_on = bool(pump)
+            if self.pump_pending is not None and self.pump_reported_on == self.pump_pending:
+                self.pump_pending = None
+                self.pump_pending_deadline = 0.0
+        else:
+            self.pump_reported_on = None
+        self.refresh_pump_control()
+
+        digital_valid = (
+            p.get("conn") == 1
+            and p.get("valid") == 1
+        )
+
+        analog_valid = (
+            p.get("adc_valid") == 1
+        )
+
+        def scaled(key):
+            if key not in p:
+                return None
+            return p[key] / 1000.0
+
+        def measurement(key, digits=2):
+            val = scaled(key)
+            if val is None:
+                return "—"
+            return f"{val:.{digits}f}"
+
+        # Main measurement cards
+        mapping = {
+            "forward": "fwd_mdBm",
+            "reflected": "refl_mdBm",
+            "temperature": "temp_mC",
+            "current": "current_mA",
+            "voltage": "voltage_mV"
+        }
+
+        def power_plausible(key):
+            # rf_valid=0 means STM32 sent a placeholder, not a real dBm reading.
+            if p.get("rf_valid") == 0:
+                return False
+            val = scaled(key)
+            return val is not None and -120.0 <= val <= 60.0
+
+        for card_name, data_key in mapping.items():
+            plausible = (card_name not in ("forward", "reflected")
+                         or power_plausible(data_key))
+            if digital_valid and plausible:
+                self.cards[card_name].set_reading(measurement(data_key))
+            else:
+                self.cards[card_name].clear()
+
+        if digital_valid:
+            alarm = p.get("alarm")
+            if alarm is not None:
+                self.cards["alarm"].set_reading(
+                    f"0x{alarm:04X}"
+                )
+            else:
+                self.cards["alarm"].clear()
+        else:
+            self.cards["alarm"].clear()
+
+        # Communications
+        self.i2c_status.setText(
+            "I²C: Connected"
+            if p.get("conn") == 1
+            else "I²C: Disconnected"
+        )
+
+        self.cards["i2c"].set_reading(
+            "Connected" if p.get("conn") == 1 else "Disconnected"
+        )
+        self.cards["uart"].set_reading("Receiving")
+
+        # Only calculate VSWR from TWO valid RF readings.
+        # STM32's rf_valid=0 marks zero placeholders as non-measurements.
+        if digital_valid and p.get("rf_valid") == 1:
+            pf = scaled("fwd_mdBm")
+            pr = scaled("refl_mdBm")
+            vswr = calculate_vswr(pf, pr)
+        else:
+            vswr = None
+        self.cards["vswr"].set_reading(
+            f"{vswr:.3f}" if vswr is not None else "N/A"
+        )
+
+        self.adc_status.setText(
+            "ADC: Active"
+            if analog_valid
+            else "ADC: Not verified"
+        )
+
+        # GPIO status
+        gpio_map = {
+            "enable": "enable",
+            "reset": "reset",
+            "alarm_in": "alarm_in"
+        }
+
+        for gui_key, packet_key in gpio_map.items():
+            level = p.get(packet_key)
+            self.diag_rows[gui_key].set_value(
+                "HIGH" if level == 1
+                else "LOW" if level == 0
+                else "—"
+            )
+
+        alarm_out = p.get("alarm_out")
+        self.diag_rows["alarm_out"].set_value(
+            "ALARM" if alarm_out == 1
+            else "LOW" if alarm_out == 0
+            else "—"
+        )
+
+        # No actual trigger pin feedback in current packet.
+        self.diag_rows["trigger"].set_value(
+            "Not monitored"
+        )
+
+        # Individual SCL/SDA line health isn't measured.
+        bus_status = (
+            "Link ACK" if p.get("conn") == 1
+            else "Unavailable"
+        )
+        self.diag_rows["scl"].set_value(
+            bus_status
+        )
+        self.diag_rows["sda"].set_value(
+            bus_status
+        )
+
+        # Analog channels
+        analog_map = {
+            "fwd_adc": "fwd_mV",
+            "refl_adc": "refl_mV",
+            "current_adc": "isense_mV",
+            "temp_adc": "tsense_mV"
+        }
+
+        for gui_key, packet_key in analog_map.items():
+            if analog_valid:
+                self.diag_rows[gui_key].set_value(
+                    measurement(packet_key, 3) + " V"
+                )
+            else:
+                self.diag_rows[gui_key].set_value("—")
+
+        # Communication details
+        self.diag_rows["i2c"].set_value(
+            "Connected"
+            if p.get("conn") == 1
+            else "Unavailable"
+        )
+
+        self.diag_rows["adc"].set_value(
+            "Samples received"
+            if analog_valid
+            else "Unavailable"
+        )
+
+        self.diag_rows["uart"].set_value(
+            "Receiving telemetry"
+        )
+
+        self.diag_rows["last_update"].set_value(
+            datetime.now().strftime("%H:%M:%S")
+        )
+
+        ms = p.get("ms")
+
+        self.diag_rows["uptime"].set_value(
+            f"{ms / 1000:.1f} s"
+            if ms is not None else "—"
+        )
+
+        # Additional information
+        if digital_valid:
+            alarm = p.get("alarm")
+
+            self.diag_rows["alarm_code"].set_value(
+                f"0x{alarm:04X}"
+                if alarm is not None else "—"
+            )
+
+            extra = {
+                "fwd_digital": ("fwd_mdBm", "dBm"),
+                "refl_digital": ("refl_mdBm", "dBm"),
+                "supply": ("voltage_mV", "V"),
+                "supply_current": ("current_mA", "A"),
+                "pa_temperature": ("temp_mC", "°C")
+            }
+
+            for gui_key, (packet_key, unit) in extra.items():
+                val = scaled(packet_key)
+                if gui_key in ("fwd_digital", "refl_digital"):
+                    if not power_plausible(packet_key):
+                        val = None
+                self.diag_rows[gui_key].set_value(
+                    f"{val:.2f} {unit}" if val is not None else "—"
+                )
+        else:
+            for key in (
+                "alarm_code", "fwd_digital", "refl_digital",
+                "supply", "supply_current", "pa_temperature"
+            ):
+                self.diag_rows[key].set_value("—")
+
+        # RF state:
+        # GPIO levels show commanded pin states only.
+        # They do NOT independently prove absence of RF.
+        if (
+            p.get("enable") == 1
+            and p.get("alarm_in") == 1
+        ):
+            self.rf_badge.setText(
+                "DISABLE REQ"
+            )
+            self.control_status.setText("Disabled command state")
+            if self.commanded_on:
+                self.commanded_on = False
+                self.power_switch.set_pending(False)
+        elif p.get("enable") == 0 and p.get("alarm_in") == 0:
+            self.rf_badge.setText("ENABLE CMD")
+            self.control_status.setText("Amplifier enable commanded; RF unverified")
+        else:
+            self.rf_badge.setText("STATE CHECK")
+            self.control_status.setText("Unexpected control-pin state")
+
+        if time.monotonic() >= self.status_message_until:
+            self.message.setText(
+                "Live telemetry received"
+                + (" [DEMO]" if self.demo else "")
+            )
+
+    # --------------------------------------------------------
+    # TIMEOUT
+    # --------------------------------------------------------
+
+    def invalidate_telemetry(self):
+        self.ntc_value.setText("— °C")
+        self.ntc_status.setText("Waiting for valid SO24 telemetry")
+        self.pump_reported_on = None
+        self.pump_pending = None
+        self.pump_pending_deadline = 0.0
+        self.refresh_pump_control()
+        for card in self.cards.values():
+            card.clear()
+        self.cards["vswr"].set_reading("N/A")
+
+        for row in self.diag_rows.values():
+            row.set_value("—")
+
+        self.commanded_on = False
+        self.power_switch.set_pending(False)
+        self.pending_on_deadline = 0.0
+        self.rf_badge.setText(
+            "UNKNOWN"
+        )
+        self.control_status.setText(
+            "RF state unverified — ON locked"
+        )
+        self.adc_status.setText(
+            "ADC: Not verified"
+        )
+
+    def check_timeout(self):
+        if self.pump_pending_deadline and time.monotonic() >= self.pump_pending_deadline:
+            self.pump_pending = None
+            self.pump_pending_deadline = 0.0
+            self.refresh_pump_control()
+            self.set_status("Pump command not confirmed — check STM32 telemetry")
+        if (self.pending_on_deadline and
+                time.monotonic() >= self.pending_on_deadline):
+            self.power_switch.set_pending(False)
+            self.pending_on_deadline = 0.0
+            self.control_status.setText("ON request timed out — not authorized")
+            self.set_status("No STM32 ON response: treated as denied")
+        if (
+            self.last_packet_time == 0
+            or time.monotonic() - self.last_packet_time
+               > TELEMETRY_TIMEOUT
+        ):
+            self.invalidate_telemetry()
+            self.cards["uart"].set_reading(
+                "Stale" if self.serial_connected else "Disconnected"
+            )
+            self.cards["i2c"].set_reading("Unknown")
+            self.cards["vswr"].set_reading("N/A")
+            self.i2c_status.setText(
+                "I²C: Unverified"
+            )
+            if time.monotonic() >= self.status_message_until:
+                self.message.setText("No recent STM32 telemetry")
+
+    def closeEvent(self, event):
+        if self.serial_connected and not self.demo and not self.exit_pending:
+            self.worker.send_command("DISABLE")
+            # Best-effort queue flush only; not hardware shutdown confirmation.
+            self.worker.msleep(250)
+        self.commanded_on = False
+        self.generator_worker.stop()
+        self.generator_worker.wait(1500)
+        self.worker.stop()
+        self.worker.wait(1500)
+        super().closeEvent(event)
+
+
+# ============================================================
+# APPLICATION START
+# ============================================================
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--port",
+        default=SERIAL_PORT
+    )
+
+    parser.add_argument(
+        "--demo",
+        action="store_true"
+    )
+
+    parser.add_argument(
+        "--windowed",
+        action="store_true"
+    )
+
+    args = parser.parse_args()
+
+    app = QApplication(sys.argv[:1])
+
+    window = PowerAmplifierGUI(
+        port=args.port,
+        demo=args.demo
+    )
+
+    if args.windowed:
+        window.show()
+    else:
+        window.showFullScreen()
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
