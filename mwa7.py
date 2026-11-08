@@ -38,18 +38,28 @@ GENERATOR_UI_MAX = 12
 GENERATOR_RESET_DBM = -5
 
 
-BACKGROUND = "#101827"
-CARD_COLOR = "#223248"
-TEXT_COLOR = "#F1F5F9"
-MUTED_COLOR = "#9AAEC7"
-BLUE = "#7DD3FC"
-GREEN = "#4ADE80"
-ORANGE = "#FBBF24"
-RED = "#F87171"
+BACKGROUND = "#F2F6FA"
+CARD_COLOR = "#FFFFFF"
+TEXT_COLOR = "#17263B"
+MUTED_COLOR = "#62788E"
+BLUE = "#167E97"
+GREEN = "#328F74"
+ORANGE = "#E6A44C"
+RED = "#D94343"
 
 
 def parse_telemetry(line):
+    """
+    Expected STM32 packet:
 
+    PA,ms=1000,conn=0,valid=0,
+    fwd_mdBm=0,refl_mdBm=0,
+    current_mA=0,voltage_mV=0,temp_mC=0,
+    alarm=0,adc_valid=0,
+    fwd_mV=0,refl_mV=0,
+    isense_mV=0,tsense_mV=0,
+    alarm_out=0,enable=1,alarm_in=1,reset=0
+    """
 
     if not line.startswith("PA,"):
         return None
@@ -83,8 +93,10 @@ def parse_telemetry(line):
 
 
 def forward_dbm_to_watts(dbm, rf_active):
+    """Correct RF conversion. Unavailable -> None; RF confirmed OFF -> 0.0.
 
-
+    Negative dBm is low positive power, NOT mathematically negative power.
+    """
     if rf_active is False:
         return 0.0
     if rf_active is not True or dbm is None:
@@ -99,7 +111,7 @@ def forward_dbm_to_watts(dbm, rf_active):
 
 
 class CsvSessionLogger:
-
+    """Both independent CSV outputs are created for EVERY login role."""
     CLINICAL_FIELDS = [
         "timestamp", "session_id", "role", "operator", "patient_id", "language",
         "event", "timer_setting_sec", "remaining_sec", "so24_temp_c", "so24_valid",
@@ -150,8 +162,10 @@ class CsvSessionLogger:
 
 
 def calculate_vswr(forward_dbm, reflected_dbm):
+    """VSWR from calibrated forward/reflected dBm at a common reference plane.
 
-
+    None indicates invalid/unavailable data, not zero reflection.
+    """
     try:
         forward = float(forward_dbm)
         reflected = float(reflected_dbm)
@@ -458,7 +472,7 @@ class GeneratorWorker(QThread):
 
 
 class PowerSwitch(QWidget):
-
+    """OFF / request-ON touch control. Never indicates unverified RF ON."""
 
     off_requested = Signal()
     on_requested = Signal()
@@ -476,13 +490,13 @@ class PowerSwitch(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#37475D"))
+        painter.setBrush(QColor("#CAD5E1"))
         painter.drawRoundedRect(8, 6, 164, 36, 18, 18)
 
         knob_x = 136 if self.pending_on else 14
-        painter.setBrush(QColor("#FBBF24" if self.pending_on else "#F1F5F9"))
+        painter.setBrush(QColor("#E6A44C" if self.pending_on else "#FFFFFF"))
         painter.drawEllipse(knob_x, 10, 28, 28)
-        painter.setPen(QColor("#AFC0D5"))
+        painter.setPen(QColor("#344A5F"))
         font = painter.font()
         font.setPointSize(10)
         font.setBold(True)
@@ -564,7 +578,7 @@ class DiagnosticRow(QFrame):
 
         pin_label = QLabel(pin)
         pin_label.setStyleSheet(
-            "color:#AFC0D5;font-size:12px;"
+            "color:#344A5F;font-size:12px;"
         )
 
         self.value = QLabel("—" + unit)
@@ -573,7 +587,7 @@ class DiagnosticRow(QFrame):
         )
         self.value.setMinimumWidth(115)
         self.value.setStyleSheet(
-            "color:#E7EEF9;"
+            "color:#263C51;"
             "font-weight:bold;font-size:13px;"
         )
 
@@ -695,7 +709,7 @@ class PowerAmplifierGUI(QMainWindow):
         self.pages.setCurrentIndex(0)
 
     def build_login_page(self):
-
+        """First screen: select language, then tap a role to enter immediately."""
         outer = QVBoxLayout(self.login_page)
         outer.setContentsMargins(30, 14, 30, 14)
         outer.setSpacing(12)
@@ -712,7 +726,7 @@ class PowerAmplifierGUI(QMainWindow):
 
         outer.addStretch(1)
         title = QLabel("Select User Role")
-        title.setStyleSheet("font-size:24px;font-weight:bold;color:#8CEBFF;")
+        title.setStyleSheet("font-size:24px;font-weight:bold;color:#008B98;")
         title.setAlignment(Qt.AlignCenter)
         outer.addWidget(title)
 
@@ -756,7 +770,7 @@ class PowerAmplifierGUI(QMainWindow):
         outer.addStretch(1)
 
     def login_as(self, role):
-
+        """Prototype role selection: no passwords or identity verification."""
         if self.role is not None or self.exit_pending:
             return
         if role not in ("doctor", "engineer"):
@@ -793,8 +807,11 @@ class PowerAmplifierGUI(QMainWindow):
         self.log_event("LOGIN", comment="Prototype role-only login; identity not verified")
 
     def apply_role_layout(self):
+        """Increase Doctor-page touch targets only; Engineer page retains V3 layout.
 
-
+        The main page already scrolls, so larger Doctor controls remain accessible
+        on the 800x480 Waveshare display without clipping the safety footer.
+        """
         doctor = self.role == "doctor"
         self.treatment_page_layout.setContentsMargins(
             13 if doctor else 12, 9 if doctor else 7,
@@ -803,7 +820,7 @@ class PowerAmplifierGUI(QMainWindow):
         self.treatment_page_layout.setSpacing(10 if doctor else 7)
         self.treatment_page_content.setStyleSheet("""
             QLabel#PageTitle { font-size: 24px; font-weight: bold; }
-            QLabel#FocusValue { font-size: 31px; font-weight: bold; color: #8CEBFF; }
+            QLabel#FocusValue { font-size: 31px; font-weight: bold; color: #008B98; }
             QLabel#DoctorHeading { font-size: 16px; font-weight: bold; }
             QLabel#FlowStep { font-size: 11px; padding: 6px; font-weight: bold; }
             QLabel#WarningBanner { font-size: 13px; font-weight: bold; }
@@ -1018,7 +1035,7 @@ class PowerAmplifierGUI(QMainWindow):
         self.generator_value.setAlignment(Qt.AlignCenter)
         self.generator_value.setObjectName("FocusValue")
         self.generator_value.setMinimumWidth(115)
-        self.generator_value.setStyleSheet("background: #061B2F; border: 2px solid #42D9FC; border-radius: 8px; padding: 5px;")
+        self.generator_value.setStyleSheet("background: #E8F3F6; border: 2px solid #078C9B; border-radius: 8px; padding: 5px;")
         gen_row.addWidget(self.generator_value, 3)
         for label, delta in (("+1", 1), ("+3", 3)):
             button = QPushButton(label)
@@ -1193,11 +1210,11 @@ class PowerAmplifierGUI(QMainWindow):
         self.current_stage = name
         for i, step in enumerate(self.flow_labels):
             if i == index:
-                step.setStyleSheet("background:#135985;color:white;border:1px solid #59D8F7;border-radius:6px;font-weight:bold;")
+                step.setStyleSheet("background:#008B94;color:white;border:1px solid #007F89;border-radius:6px;font-weight:bold;")
             elif i < index:
-                step.setStyleSheet("background:#134537;color:#86EFAC;border:1px solid #28745C;border-radius:6px;")
+                step.setStyleSheet("background:#D7EDE5;color:#216950;border:1px solid #9BC9B7;border-radius:6px;")
             else:
-                step.setStyleSheet("background:#203147;color:#8EA5BE;border:1px solid #34475D;border-radius:6px;")
+                step.setStyleSheet("background:#E0EAF3;color:#50647B;border:1px solid #C9D9E7;border-radius:6px;")
 
     def notify_popup(self, key, title, message, serious=False):
 
@@ -1334,10 +1351,10 @@ class PowerAmplifierGUI(QMainWindow):
         if key not in ("NO_PUMP_SPEED_FEEDBACK",):
             self.notify_popup("WARN_" + key, "Treatment warning" if not critical else "TREATMENT STOPPED", message, serious=critical)
         self.warning_banner.setStyleSheet(
-            "background:#7F2635;color:white;border:2px solid #F87171;"
+            "background:#A92C39;color:white;border:2px solid #D94343;"
             "border-radius:7px;padding:7px;font-weight:bold;"
             if critical else
-            "background:#544014;color:#FFF1C1;border:1px solid #FBBF24;"
+            "background:#FFF2D6;color:#775000;border:1px solid #E6A44C;"
             "border-radius:7px;padding:7px;font-weight:bold;"
         )
 
@@ -1363,8 +1380,11 @@ class PowerAmplifierGUI(QMainWindow):
         self.set_status(message + "; RF OFF requested, verify hardware state", 15)
 
     def active_fault(self, p):
+        """Assess a single, validated telemetry snapshot during treatment.
 
-
+        Pump speed cannot be inferred from pump_on; requires physical flow/speed
+        feedback. Only calibrated RF power readings support the VSWR threshold.
+        """
         if p.get("so24_valid") != 1 or not isinstance(p.get("so24_temp_mC"), int):
             return "SO24_INVALID", "SO24 temperature sensor invalid"
         ntc = p["so24_temp_mC"] / 1000
@@ -1422,7 +1442,7 @@ class PowerAmplifierGUI(QMainWindow):
         self.update_flow_stage()
 
     def outputs_off_reported(self):
-
+        """GUI evidence only. Neither proves absence of RF nor verifies pump flow."""
         p = self.last_telemetry
         fresh = (self.last_packet_time > 0 and
                  time.monotonic() - self.last_packet_time <= TELEMETRY_TIMEOUT)
@@ -1432,7 +1452,7 @@ class PowerAmplifierGUI(QMainWindow):
                     and not self.pending_treatment_start and self.timer_deadline is None)
 
     def reset_treatment_cycle(self):
-
+        """New cycle in the same GUI; never clear fault or bypass RF OFF checks."""
         if self.role is None or self.exit_pending:
             return
         if self.timer_deadline is not None or self.pending_treatment_start:
@@ -1479,7 +1499,7 @@ class PowerAmplifierGUI(QMainWindow):
         self.set_status("Treatment settings reset — ready to configure a new cycle")
 
     def logout_to_login(self):
-
+        """Close the current CSV session and return to language/role selection."""
         if self.role is None or self.exit_pending:
             return
         if self.timer_deadline is not None or self.pending_treatment_start:
@@ -1683,7 +1703,7 @@ class PowerAmplifierGUI(QMainWindow):
         self.doctor_rf_switch.setEnabled(self.generator_connected)
         self.doctor_rf_status.setText("ON · generator readback" if on else "OFF · generator readback")
         self.generator_output.setText("RF: ON (readback)" if on else "RF: OFF (readback)")
-        self.generator_output.setStyleSheet("color:#4ADE80;" if on else "color:#F87171;")
+        self.generator_output.setStyleSheet("color:#328F74;" if on else "color:#D94343;")
         if self.pending_treatment_start and on:
             self.pending_treatment_start = False
             self.timer_deadline = time.monotonic() + self.timer_setting_sec
@@ -1725,7 +1745,7 @@ class PowerAmplifierGUI(QMainWindow):
             "Diagnostics & Pin Status"
         )
         subtitle.setStyleSheet(
-            "color:#9AAEC7;font-size:12px;"
+            "color:#62788E;font-size:12px;"
         )
 
         heading_box.addWidget(title)
@@ -1866,8 +1886,8 @@ class PowerAmplifierGUI(QMainWindow):
     def apply_styles(self):
         self.setStyleSheet("""
         QMainWindow, QWidget {
-            background: #071628;
-            color: #F1F5F9;
+            background: #F2F6FA;
+            color: #17263B;
             font-family: "DejaVu Sans";
             font-size: 12px;
         }
@@ -1875,65 +1895,65 @@ class PowerAmplifierGUI(QMainWindow):
         QLabel#PageTitle {
             font-size: 20px;
             font-weight: bold;
-            color: white;
+            color: #17263B;
         }
 
         QLabel#SectionTitle {
             font-size: 15px;
             font-weight: bold;
-            color: #F1F5F9;
+            color: #17263B;
         }
 
         QLabel#RFBadge {
-            background: #392A29;
-            color: #F97316;
+            background: #E9EDF2;
+            color: #77582E;
             border-radius: 12px;
             padding: 5px 12px;
             font-weight: bold;
         }
 
         QFrame#MetricCard {
-            background: #0B2540;
-            border: 1px solid #2294D2;
+            background: #FFFFFF;
+            border: 1px solid #B5CBDF;
             border-radius: 9px;
         }
 
         QLabel#MetricTitle {
-            color: #CDD9E7;
+            color: #344A5F;
             font-size: 12px;
         }
 
         QLabel#MetricValue {
-            color: white;
+            color: #17263B;
             font-size: 21px;
             font-weight: bold;
         }
 
         QLabel#MetricUnit {
-            color: #9AAEC7;
+            color: #62788E;
             font-size: 11px;
         }
 
         QLabel#MetricSource {
-            color: #8FA3BC;
+            color: #60778E;
             font-size: 10px;
         }
 
         QFrame#ControlCard {
-            background: #0B2540;
-            border: 1px solid #2294D2;
+            background: #FFFFFF;
+            border: 1px solid #B5CBDF;
             border-radius: 9px;
         }
 
         QFrame#DiagnosticRow {
-            background: #0B2540;
-            border: 1px solid #2294D2;
+            background: #FFFFFF;
+            border: 1px solid #B5CBDF;
             border-radius: 8px;
         }
 
         QPushButton {
-            background: #11548C;
-            border: 1px solid #5CCDFB;
+            background: #247CB1;
+            border: 1px solid #3B8CB8;
             border: none;
             border-radius: 8px;
             color: white;
@@ -1942,96 +1962,100 @@ class PowerAmplifierGUI(QMainWindow):
         }
 
         QPushButton:pressed {
-            background: #405773;
+            background: #17608E;
         }
 
         QPushButton#RoleLoginButton {
-            background: #0C4269;
-            border: 2px solid #56C8F7;
+            background: #187F95;
+            border: 2px solid #A2C8DD;
             font-size: 20px;
             font-weight: bold;
         }
 
         QPushButton#ExitButton {
-            background: #C62F30;
-            border: 1px solid #FF8C85;
+            background: #CF3C42;
+            border: 1px solid #B93D41;
             color: white;
             font-size: 12px;
             padding: 7px 12px;
         }
 
         QPushButton#OffButton {
-            background: #BF2425;
-            border: 1px solid #FF8378;
+            background: #CB383C;
+            border: 1px solid #B93D41;
             font-size: 14px;
             font-weight: bold;
         }
 
         QPushButton#OffButton:pressed {
-            background: #B83A4B;
+            background: #A92C39;
         }
 
         QPushButton#NavButton {
-            background: #10588E;
-            border: 1px solid #56C8F7;
+            background: #247CB1;
+            border: 1px solid #A2C8DD;
             font-size: 11px;
             padding: 7px 10px;
         }
 
         QLabel#FooterMessage {
-            color: #A9BACF;
+            color: #4B6176;
             font-size: 10px;
         }
         QLabel#StandardsFooter {
             font-size: 9px;
-            color: #88A3BB;
+            color: #617789;
             padding: 2px;
         }
         QLabel#FlowStep { font-size: 9px; padding: 4px; }
-        QMessageBox { background: #071628; color: #F1F5F9; }
-        QMessageBox QLabel { font-size: 14px; color: #F1F5F9; }
-        QMessageBox QPushButton { min-width: 125px; background: #1474AC; }
+        QMessageBox { background: #F2F6FA; color: #17263B; }
+        QMessageBox QLabel { font-size: 14px; color: #17263B; }
+        QMessageBox QPushButton { min-width: 125px; background: #247CB1; }
 
         QPushButton#PumpSwitch {
-            background: #7F2635;
-            border: 2px solid #F87171;
+            background: #E8EEF3;
+            color: #17263B;
+            border: 2px solid #B5C7D5;
             border-radius: 19px;
             font-size: 13px;
             font-weight: bold;
             padding: 6px 10px;
         }
         QPushButton#PumpSwitch:checked {
-            background: #126644;
-            border: 2px solid #4ADE80;
+            color: white;
+            background: #16876E;
+            border: 2px solid #328F74;
         }
         QPushButton#PumpSwitch:disabled {
-            background: #455166;
-            border-color: #6B7280;
+            color: #40556A;
+            background: #D5DDE5;
+            border-color: #B0BBC7;
         }
         QLabel#PumpReported {
-            color: #CDD9E7;
+            color: #344A5F;
             font-size: 12px;
             font-weight: bold;
         }
         QPushButton#GeneratorRFSwitch {
-            background: #7F2635;
-            border: 2px solid #F87171;
+            background: #E8EEF3;
+            border: 2px solid #B5C7D5;
             border-radius: 19px;
             font-size: 13px;
             font-weight: bold;
-            color: white;
+            color: #17263B;
             padding: 6px 10px;
         }
         QPushButton#GeneratorRFSwitch:checked {
-            background: #126644;
-            border: 2px solid #4ADE80;
+            color: white;
+            background: #16876E;
+            border: 2px solid #328F74;
         }
-        QPushButton#GeneratorRFSwitch:disabled { background: #455166; border-color: #6B7280; }
+        QPushButton#GeneratorRFSwitch:disabled { color: #40556A; background: #D5DDE5; border-color: #B0BBC7; }
         QLabel#GeneratorRFStatus { font-size: 11px; font-weight: bold; }
-        QLabel#FocusValue { color: #8CEBFF; font-size: 22px; font-weight: bold; }
-        QSlider::groove:horizontal { height: 9px; border-radius: 4px; background: #455872; }
-        QSlider::sub-page:horizontal { background: #258AD1; border-radius: 4px; }
-        QSlider::handle:horizontal { background: #F1F5F9; width: 23px; margin: -8px 0; border-radius: 11px; }
+        QLabel#FocusValue { color: #008B98; font-size: 22px; font-weight: bold; }
+        QSlider::groove:horizontal { height: 9px; border-radius: 4px; background: #D0DCE7; }
+        QSlider::sub-page:horizontal { background: #2086B8; border-radius: 4px; }
+        QSlider::handle:horizontal { background: #17263B; width: 23px; margin: -8px 0; border-radius: 11px; }
         QSlider:disabled { opacity: 0.5; }
         QScrollArea {
             background: transparent;
@@ -2039,13 +2063,13 @@ class PowerAmplifierGUI(QMainWindow):
         }
 
         QScrollBar:vertical {
-            background: #17253A;
+            background: #DCE6EF;
             width: 12px;
             border-radius: 6px;
         }
 
         QScrollBar::handle:vertical {
-            background: #6483AC;
+            background: #8CA8BF;
             border-radius: 6px;
             min-height: 40px;
         }
@@ -2058,7 +2082,7 @@ class PowerAmplifierGUI(QMainWindow):
 
 
     def request_exit(self):
-
+        """Ask STM32 to turn RF off before quitting; do not imply confirmation."""
         if self.exit_pending:
             return
         self.exit_pending = True
