@@ -1,0 +1,1 @@
+python3 -c "import socket; s=socket.create_connection(('192.168.10.10',5025),3); s.sendall(b'*IDN?\n'); print(s.recv(1024).decode(errors='replace')); s.close()"
