@@ -3854,7 +3854,7 @@ class PowerAmplifierGUI(QMainWindow):
         self.pump_diag_notice.setWordWrap(True)
         content.addWidget(self.pump_diag_notice)
         buttons = QHBoxLayout()
-        for text, cmd in (("Pump ON (verified only)", "PUMP_ON"),
+        for text, cmd in (("Test PUMP_ON UART (NO RUN)", "PUMP_ON"),
                           ("Pump OFF", "PUMP_OFF")):
             btn = QPushButton(text)
             btn.setObjectName("NavButton")
@@ -3881,17 +3881,28 @@ class PowerAmplifierGUI(QMainWindow):
         p = self.last_telemetry
         fresh = self.serial_connected and self.last_packet_time and (time.monotonic()-self.last_packet_time < TELEMETRY_TIMEOUT)
         self.pump_page_rows["link"].set_value("Fresh" if fresh else "Disconnected / stale")
-        self.pump_page_rows["command"].set_value("INHIBITED · no confirmed hardware RUN control" if not PUMP_RUN_INTERFACE_VERIFIED else
+        self.pump_page_rows["command"].set_value("NO STM32 PUMP_ON handler · RUN inhibited" if not PUMP_RUN_INTERFACE_VERIFIED else
                                                   "ON" if self.pump_reported_on else "OFF" if self.pump_reported_on is False else "UNKNOWN")
         self.pump_page_rows["rpm"].set_value(f"{self.pump_rpm_measured:.1f} RPM" if fresh and self.pump_rpm_measured is not None else "UNKNOWN")
         self.pump_page_rows["tacho"].set_value(self.pump_status_text if fresh else "UNKNOWN")
         self.pump_page_rows["error"].set_value(f"RAW {self.pump_error_input} · polarity not validated" if fresh and self.pump_error_input is not None else "UNKNOWN")
-        self.pump_diag_notice.setText("PUMP RUN INHIBITED · Verify hardware default-OFF and fault polarity; flow must be measured independently."
+        self.pump_diag_notice.setText("PUMP RUN INHIBITED · STM32 firmware ignores PUMP_ON; ensure hardware default-OFF before commissioning. Flow sensor still needed."
                                       if not PUMP_RUN_INTERFACE_VERIFIED else self.pump_status_text)
 
     def pump_diagnostic_command(self, cmd):
         if cmd == "PUMP_ON":
-            self.toggle_pump()
+            # Diagnostic only: the installed CM7 firmware does not implement
+            # PUMP_ON and the physical RUN interface is not fail-safe.
+            if not self.serial_connected:
+                self.set_status("Pump UART test unavailable: STM32 disconnected")
+                return
+            if self.worker.send_command("PUMP_ON"):
+                self.log_event("PUMP_ON_UART_TEST", comment="UART test only; no motor actuation or STM32 handler")
+                self.set_status("PUMP_ON transmitted (TEST ONLY). Current STM32 firmware has no PUMP_ON handler; no motor start expected.", 8.0)
+                self.notify_popup("PUMP_UART_TEST_ONLY", "Pump UART command test",
+                                  "PUMP_ON was queued for transmission. The current CM7 firmware does not implement that command. This test does NOT turn on the motor. An STM32 command handler, verified OFF-by-default electronic interface and actual pump feedback are required.")
+            else:
+                self.set_status("Could not queue PUMP_ON UART test")
             return
         if self.serial_connected:
             self.worker.send_command("PUMP_OFF")
