@@ -245,7 +245,7 @@ PA_INT_KEYS = ("fwd_mdBm", "refl_mdBm", "current_mA", "voltage_mV", "temp_mC", "
 PA_BOOL_KEYS = ("conn", "valid", "rf_valid", "adc_valid", "alarm_out", "enable", "alarm_in",
                 "reset", "on_locked", "ri11_valid", "ri11_calibrated")
 PA_KEYS = set(PA_UINT_KEYS) | set(PA_INT_KEYS) | {"rf_state"}
-PA_OPTIONAL_KEYS = {"pump_on", "pump_rpm_x10", "pump_error_raw"}      # sent by some firmware builds; accepted, not required
+PA_OPTIONAL_KEYS = {"pump_on", "pump_rpm_x10", "pump_error_raw", "system_started", "alarm_latched"}  # verified STM32 extension fields
 RF_STATES = ("ENABLED", "OFF")
 
 
@@ -293,7 +293,9 @@ def parse_pa(s: str):
             return None
         if (k in PA_UINT_KEYS or k in PA_OPTIONAL_KEYS) and n < 0:
             return None
-        if (k in PA_BOOL_KEYS or k == "pump_on" or k == "pump_error_raw") and n not in (0, 1):
+        if (k in PA_BOOL_KEYS or k in ("pump_on", "pump_error_raw", "system_started", "alarm_latched")) and n not in (0, 1):
+            return None
+        if k == "pump_rpm_x10" and n > 100000:
             return None
         out[k] = n
     if set(out) - PA_OPTIONAL_KEYS != PA_KEYS:
@@ -774,7 +776,7 @@ class Watchdog:
                     cond.add("PUMP_RPM_HIGH")
                 if tel.get("pump_on") == 0 and rpm_x10 > 0:
                     cond.add("PUMP_RPM_UNCOMMANDED")
-                if rpm_x10 == 0:
+                if run_confirmed and rpm_x10 == 0:
                     cond.add("PUMP_STOP_NO_TACHO")
             if not tel["ri11_valid"]:
                 cond.add("TEMP_SENSOR_FAULT")
