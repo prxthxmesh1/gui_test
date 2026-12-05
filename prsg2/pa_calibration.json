@@ -1,0 +1,122 @@
+{
+  "description": "Amplifier transfer curve: generator input (dBm) -> forward output (W). Source: readings.pdf, forward power column.",
+  "updated": "2026-11-11T00:00:00",
+  "points": [
+    {
+      "input_dbm": -15,
+      "output_w": 0.0299
+    },
+    {
+      "input_dbm": -14,
+      "output_w": 0.0457
+    },
+    {
+      "input_dbm": -13,
+      "output_w": 0.067
+    },
+    {
+      "input_dbm": -12,
+      "output_w": 0.0929
+    },
+    {
+      "input_dbm": -11,
+      "output_w": 0.1312
+    },
+    {
+      "input_dbm": -10,
+      "output_w": 0.1791
+    },
+    {
+      "input_dbm": -9,
+      "output_w": 0.2489
+    },
+    {
+      "input_dbm": -8,
+      "output_w": 0.3281
+    },
+    {
+      "input_dbm": -7,
+      "output_w": 0.4634
+    },
+    {
+      "input_dbm": -6,
+      "output_w": 0.6383
+    },
+    {
+      "input_dbm": -5,
+      "output_w": 0.9099
+    },
+    {
+      "input_dbm": -4,
+      "output_w": 1.3032
+    },
+    {
+      "input_dbm": -3,
+      "output_w": 1.8621
+    },
+    {
+      "input_dbm": -2,
+      "output_w": 2.6792
+    },
+    {
+      "input_dbm": -1,
+      "output_w": 3.9355
+    },
+    {
+      "input_dbm": 0,
+      "output_w": 5.6234
+    },
+    {
+      "input_dbm": 1,
+      "output_w": 8.2224
+    },
+    {
+      "input_dbm": 2,
+      "output_w": 11.4815
+    },
+    {
+      "input_dbm": 3,
+      "output_w": 16.4437
+    },
+    {
+      "input_dbm": 4,
+      "output_w": 22.1309
+    },
+    {
+      "input_dbm": 5,
+      "output_w": 30.1995
+    },
+    {
+      "input_dbm": 6,
+      "output_w": 39.9025
+    },
+    {
+      "input_dbm": 7,
+      "output_w": 52.9663
+    },
+    {
+      "input_dbm": 8,
+      "output_w": 68.8652
+    },
+    {
+      "input_dbm": 9,
+      "output_w": 93.3254
+    },
+    {
+      "input_dbm": 10,
+      "output_w": 116.681
+    },
+    {
+      "input_dbm": 11,
+      "output_w": 148.2518
+    },
+    {
+      "input_dbm": 12,
+      "output_w": 183.2314
+    },
+    {
+      "input_dbm": 12.7,
+      "output_w": 199.5262
+    }
+  ]
+}
